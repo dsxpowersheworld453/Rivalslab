@@ -1,1 +1,0 @@
-Hero portrait images are optional. Run `python assets/hero-avatars/download_avatars.py` from the project root (after installing requests and beautifulsoup4) to fetch available default portraits into this folder. Review source-site terms before redistributing artwork. The frontend falls back to initials when an image is unavailable.
