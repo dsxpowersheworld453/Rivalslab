@@ -12,22 +12,26 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
 
 load_dotenv()
+# Keep the package's on-disk cache in a temp dir (free hosts have small/ephemeral disks).
+os.environ.setdefault("RIVALS_API_CACHE_DIR", "/tmp/rivals-api-cache")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("onetrick-atlas")
 
 BASE = Path(__file__).parent
 STATIC = BASE / "static"
 DB_PATH = Path(os.getenv("ATLAS_DB", str(BASE / "atlas.sqlite3")))
-SCAN_LIMIT = max(10, min(int(os.getenv("SCAN_LIMIT", "75")), 500))
-REFRESH_HOURS = max(1, int(os.getenv("REFRESH_HOURS", "2")))
+SCAN_LIMIT = max(10, min(int(os.getenv("SCAN_LIMIT", "1000")), 1000))   # leaderboard is top 1000
+REFRESH_HOURS = max(1, int(os.getenv("REFRESH_HOURS", "6")))
 ADMIN_TOKEN = os.getenv("ATLAS_ADMIN_TOKEN", "")
 PLATFORM = int(os.getenv("RIVALS_PLATFORM", "1"))  # 1=PC in the package examples
 RETRY_MINUTES = max(1, int(os.getenv("RETRY_MINUTES", "10")))       # retry delay after a failed scan
 VISIT_REFRESH_MINUTES = max(5, int(os.getenv("VISIT_REFRESH_MINUTES", "60")))
-REQUEST_DELAY = max(0.0, float(os.getenv("REQUEST_DELAY_SECONDS", "0.5")))  # polite pause between players
+REQUEST_DELAY = max(0.0, float(os.getenv("REQUEST_DELAY_SECONDS", "0.3")))  # polite pause between players
 KEEPALIVE_URL = os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL", "")
 REFRESH_LOCK = threading.Lock()
 LAST_ERROR = None
+LAST_DIAG = 0.0
+MAX_CONSECUTIVE_FAILS = int(os.getenv("MAX_CONSECUTIVE_FAILS", "25"))
 SCAN_STATE = {"running": False, "done": 0, "total": 0, "started_at": None}
 
 scheduler = BackgroundScheduler(timezone="UTC")
@@ -142,63 +146,92 @@ def get_client():
         from rivals_api import RivalsClient
     except ImportError as exc:
         raise RuntimeError("rivals-api is not installed. Run pip install -r requirements.txt.") from exc
-    # Multi-source enrichment is enabled by default. If a provider is unavailable,
-    # the package retains source errors/coverage rather than fabricating values.
-    return RivalsClient()
+    # Prefer the lightweight RivalsData-only mode (no Tracker.gg name lookups, which were
+    # returning 404 for most players). Older/newer builds without that option fall back.
+    try:
+        return RivalsClient(enrich=False)
+    except TypeError:
+        return RivalsClient()
+
+def flex(fn, *args, **kwargs):
+    """Call fn with optional keyword args, dropping them if this package version rejects them."""
+    try:
+        return fn(*args, **kwargs)
+    except TypeError:
+        return fn(*args)
+
+def hero_label(h, raw):
+    name = val(h, "hero_name", "name", default=val(raw, "hero_name", "name"))
+    if name:
+        return str(name)
+    hid = val(h, "hero_id", "id", default=val(raw, "hero_id", "id"))
+    if hid is not None:
+        try:
+            from rivals_api import hero_name
+            found = hero_name(int(hid))
+            if found:
+                return str(found)
+        except Exception:
+            pass
+        return f"Hero {hid}"
+    return "Unknown"
 
 def get_hero_rows(player):
+    """Competitive hero rows. Tries the light provider-summary calls first."""
+    errors = []
+    attempts = []
     stats = val(player, "stats")
-    if stats is None:
-        return []
-    try:
-        return rows_from(stats.heroes(mode="competitive"), ("heroes", "data"))
-    except TypeError:
-        try: return rows_from(stats.heroes(), ("heroes", "data"))
+    if stats is not None:
+        attempts.append(("stats.heroes(competitive)", lambda: stats.heroes(mode="competitive")))
+        summary = getattr(stats, "summary_heroes", None)
+        if callable(summary):
+            attempts.append(("stats.summary_heroes(competitive)", lambda: summary(mode="competitive")))
+    heroes_mgr = val(player, "heroes")
+    summary2 = getattr(heroes_mgr, "summary", None) if heroes_mgr is not None else None
+    if callable(summary2):
+        attempts.append(("heroes.summary()", lambda: summary2()))
+    for label, fn in attempts:
+        try:
+            rows = rows_from(fn(), ("heroes", "data"))
+            if rows:
+                return rows, None
+            errors.append(f"{label}: empty")
         except Exception as exc:
-            log.warning("Could not retrieve competitive hero stats: %s", exc)
-            return []
-    except Exception as exc:
-        log.warning("Could not retrieve competitive hero stats: %s", exc)
-        return []
+            errors.append(f"{label}: {exc}")
+    return [], "; ".join(errors) or "no hero-stat method available"
 
 def serialize_player(client, uid, board_row=None):
-    player = client.get_player(uid)
-    pdata = plain(player)
+    """Returns the player dict, or raises RuntimeError if no hero data could be read."""
+    key = int(uid) if str(uid).isdigit() else uid
+    player = flex(client.get_player, key, enrich=False)
     name = str(val(player, "name", "username", default=val(board_row or {}, "name", "player_name", default=uid)))
     rank = rank_text(player)
     level = val(player, "level", default=None)
-    total_games = None
-    overall_win = None
-    stats = val(player, "stats")
-    if stats is not None:
-        try:
-            overall = stats.win_rate(mode="competitive")
-            overall_data = plain(overall)
-            total_games = val(overall, "games", default=val(overall_data, "games", "total_games"))
-            overall_win = pct(val(overall, "win_rate_pct", "win_rate", default=val(overall_data, "win_rate_pct", "win_rate")))
-        except Exception as exc:
-            log.debug("Overall competitive record unavailable for %s: %s", uid, exc)
 
-    hero_rows = get_hero_rows(player)
+    hero_rows, why = get_hero_rows(player)
     parsed = []
     for h in hero_rows:
         raw = plain(h)
-        hero_name = str(val(h, "name", "hero_name", default=val(raw, "name", "hero_name", "hero_id", default="Unknown")))
-        games = int(val(h, "games", "matches", default=val(raw, "games", "matches", default=0)) or 0)
-        wins = int(val(h, "wins", default=val(raw, "wins", default=0)) or 0)
-        losses = int(val(h, "losses", default=val(raw, "losses", default=max(0, games-wins))) or 0)
-        win = pct(val(h, "win_rate_pct", "win_rate", default=val(raw, "win_rate_pct", "win_rate")))
+        block = raw.get("competitive") if isinstance(raw, dict) and isinstance(raw.get("competitive"), dict) else raw
+        games = int(val(block, "games", "matches", default=0) or 0)
+        wins = int(val(block, "wins", default=0) or 0)
+        losses = int(val(block, "losses", default=max(0, games - wins)) or 0)
+        win = pct(val(block, "win_rate_pct", "win_rate"))
         if win is None and games:
             win = wins / games * 100
         if games > 0:
             parsed.append({
-                "name": hero_name, "games": games, "wins": wins, "losses": losses,
+                "name": hero_label(h, raw), "games": games, "wins": wins, "losses": losses,
                 "win": round(float(win or 0), 2),
-                "play_time": val(h, "play_time", default=val(raw, "play_time")),
+                "play_time": val(block, "play_time"),
                 "source": "rivals-api competitive hero stats"
             })
-    if not total_games:
-        total_games = sum(x["games"] for x in parsed)
+    if not parsed:
+        raise RuntimeError(f"no competitive hero data ({why or 'rows had 0 games'})")
+
+    total_games = sum(x["games"] for x in parsed)
+    total_wins = sum(x["wins"] for x in parsed)
+    overall_win = round(total_wins / total_games * 100, 2) if total_games else None
     for h in parsed:
         h["share"] = round(h["games"] / total_games * 100, 2) if total_games else 0.0
     parsed.sort(key=lambda x: (x["share"], x["games"]), reverse=True)
@@ -211,14 +244,17 @@ def serialize_player(client, uid, board_row=None):
     }
 
 def with_retry(fn, tries=3, base=2.0):
-    """Retry a flaky/rate-limited upstream call with exponential backoff."""
+    """Retry a flaky/rate-limited upstream call with exponential backoff (honours Retry-After)."""
     for attempt in range(tries):
         try:
             return fn()
-        except Exception:
+        except Exception as exc:
             if attempt == tries - 1:
                 raise
-            time.sleep(base * (2 ** attempt))
+            hint = getattr(exc, "retry_after", None)
+            try: wait = min(float(hint), 90.0) if hint else base * (2 ** attempt)
+            except (TypeError, ValueError): wait = base * (2 ** attempt)
+            time.sleep(wait)
 
 def save_player(p):
     with db() as con:
@@ -249,6 +285,10 @@ def refresh_data():
             if not entries:
                 raise RuntimeError("The global leaderboard returned no player rows.")
             SCAN_STATE["total"] = len(entries)
+            log.info("Leaderboard returned %s rows (asked for %s)", len(entries), SCAN_LIMIT)
+            seen_uids = set()
+            consecutive = 0
+            first_error = None
             for i, entry in enumerate(entries, 1):
                 raw = plain(entry)
                 uid = val(entry, "uid", "player_uid", "player_id", "id",
@@ -256,27 +296,37 @@ def refresh_data():
                 if uid is None:
                     failed += 1
                 else:
+                    seen_uids.add(str(uid))
                     try:
                         save_player(with_retry(lambda: serialize_player(client, str(uid), entry)))
                         succeeded += 1
+                        consecutive = 0
                     except Exception as exc:
                         failed += 1
+                        consecutive += 1
+                        first_error = first_error or str(exc)
                         log.warning("Player scan failed for UID %s: %s", uid, exc)
+                        if consecutive >= MAX_CONSECUTIVE_FAILS and succeeded == 0:
+                            raise RuntimeError(f"First {consecutive} players all failed. Latest reason: {exc}")
+                        if consecutive >= MAX_CONSECUTIVE_FAILS * 2:
+                            raise RuntimeError(f"Upstream looks blocked/rate-limited ({consecutive} failures in a row). Latest reason: {exc}")
                 SCAN_STATE["done"] = i
-                if i % 10 == 0:
-                    log.info("Scanned %s/%s leaderboard candidates", i, len(entries))
+                if i % 25 == 0:
+                    log.info("Scanned %s/%s leaderboard candidates (%s ok, %s failed)", i, len(entries), succeeded, failed)
                 time.sleep(REQUEST_DELAY)
         if succeeded == 0:
             raise RuntimeError("No player on the leaderboard could be scanned (all upstream lookups failed).")
         with db() as con:
             # Drop players that left the cohort, but only after a scan that worked.
-            con.execute("DELETE FROM players WHERE updated_at < ?", (started,))
+            if seen_uids:
+                marks = ",".join("?" * len(seen_uids))
+                con.execute(f"DELETE FROM players WHERE uid NOT IN ({marks})", tuple(seen_uids))
             con.execute("""INSERT INTO scan_log(started_at,finished_at,scanned,succeeded,failed,error)
                 VALUES(?,?,?,?,?,?)""", (started, utcnow(), len(entries), succeeded, failed, None))
         meta_set("last_updated", utcnow())
-        meta_set("source", "rivals-api 4.0.0 (multi-source)")
+        meta_set("source", "rivals-api 5.x (RivalsData top-1000 leaderboard)")
         meta_set("scan_limit", SCAN_LIMIT)
-        meta_set("season", "Current competitive season (resolved by rivals-api)")
+        meta_set("season", str(val(board, "season", default="Current competitive season")))
         meta_set("last_scan", {"scanned": len(entries), "succeeded": succeeded, "failed": failed})
         LAST_ERROR = None
         schedule_next(REFRESH_HOURS * 60)
@@ -377,7 +427,7 @@ def status():
         last = con.execute("SELECT * FROM scan_log ORDER BY id DESC LIMIT 1").fetchone()
     return {
         "connected": count > 0, "indexed_players": count,
-        "last_updated": meta_get("last_updated"), "source": meta_get("source", "rivals-api 4.0.0"),
+        "last_updated": meta_get("last_updated"), "source": meta_get("source", "rivals-api 5.x"),
         "scan_limit": meta_get("scan_limit", SCAN_LIMIT),
         "refresh_hours": REFRESH_HOURS, "last_scan": meta_get("last_scan"),
         "last_error": LAST_ERROR or (last["error"] if last else None),
@@ -411,7 +461,7 @@ def one_tricks(hero: str | None = None, threshold: float = 85, min_games: int = 
                 })
     found.sort(key=lambda x: (x["score"], x["games"]), reverse=True)
     return {"data": found[:limit], "total": len(found), "threshold": threshold,
-            "min_games": min_games, "scope": f"Scanned global leaderboard cohort; up to {SCAN_LIMIT} candidates."}
+            "min_games": min_games, "scope": f"Scanned global leaderboard cohort; top {SCAN_LIMIT} of the competitive leaderboard."}
 
 @app.get("/api/heroes")
 def heroes():
@@ -514,6 +564,32 @@ def refresh(x_atlas_token: str | None = Header(default=None)):
         raise HTTPException(status_code=403, detail="Set ATLAS_ADMIN_TOKEN on the server to enable manual refresh.")
     threading.Thread(target=refresh_data, daemon=True).start()
     return {"ok": True, "message": "Refresh started."}
+
+@app.get("/api/diagnose")
+def diagnose():
+    """One-click health check of the upstream data source (rate limited to once a minute)."""
+    global LAST_DIAG
+    if time.time() - LAST_DIAG < 60:
+        raise HTTPException(status_code=429, detail="Try again in a minute.")
+    LAST_DIAG = time.time()
+    out = {"leaderboard": None, "sample_row_keys": None, "player": None, "hero_rows": None, "errors": []}
+    try:
+        with get_client() as client:
+            board = client.leaderboards.fetch(limit=5, platform=PLATFORM)
+            rows = rows_from(board, ("players", "leaderboard", "data", "results"))
+            out["leaderboard"] = len(rows)
+            if rows:
+                out["sample_row_keys"] = sorted(plain(rows[0]).keys()) if isinstance(plain(rows[0]), dict) else None
+                uid = val(rows[0], "uid", "player_uid", "player_id", "id")
+                try:
+                    p = serialize_player(client, str(uid), rows[0])
+                    out["player"] = p["name"]; out["hero_rows"] = len(p["heroes"])
+                except Exception as exc:
+                    out["errors"].append(f"player {uid}: {exc}")
+    except Exception as exc:
+        out["errors"].append(str(exc))
+    out["ok"] = not out["errors"]
+    return out
 
 @app.get("/api/scan-history")
 def scan_history():
