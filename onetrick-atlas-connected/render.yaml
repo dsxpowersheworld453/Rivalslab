@@ -6,9 +6,9 @@ services:
     startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
     envVars:
       - key: SCAN_LIMIT
-        value: "75"
+        value: "1000"
       - key: REFRESH_HOURS
-        value: "2"
+        value: "6"
       - key: VISIT_REFRESH_MINUTES
         value: "60"
       - key: REQUEST_DELAY_SECONDS
