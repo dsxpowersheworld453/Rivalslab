@@ -1,0 +1,4 @@
+./vendor/rivalsdata_api\nfastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+apscheduler>=3.10,<4
+python-dotenv>=1.0,<2
